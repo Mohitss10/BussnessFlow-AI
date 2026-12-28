@@ -710,40 +710,70 @@ export function WorkspaceProvider({ children }) {
     [requireUid],
   );
 
-  const addMessage = useCallback(
-    async (conversationId, payload) => {
-      const uid = requireUid();
-      const msgId = makeSafeId('msg');
-      const msgPath = `users/${uid}/conversations/${conversationId}/messages/${msgId}`;
-      const convPath = `users/${uid}/conversations/${conversationId}`;
-      const existingConv = conversations.find((c) => c.id === conversationId);
-      const nextCount = (existingConv?.messageCount ?? 0) + 1;
-      try {
-        const msgData = {
-          ownerId: uid,
-          conversationId,
-          role: payload.role,
-          content: payload.content.slice(0, 12000),
-          feedback: 'none',
-          savedAsInsight: false,
-          createdAt: serverTimestamp(),
-        };
-        if (payload.metrics && payload.metrics.length > 0) {
-          msgData.metrics = payload.metrics.slice(0, 8);
-        }
-        await setDoc(doc(db, msgPath), msgData);
-        await updateDoc(doc(db, convPath), {
-          lastMessagePreview: payload.content.replace(/\s+/g, ' ').slice(0, 180),
-          messageCount: nextCount,
-          updatedAt: serverTimestamp(),
-        });
-        return msgId;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, msgPath);
-      }
-    },
-    [requireUid, conversations],
-  );
+
+const addMessage = useCallback(
+  async (conversationId, payload) => {
+    const uid = requireUid();
+
+    const msgId = makeSafeId('msg');
+    const msgPath = `users/${uid}/conversations/${conversationId}/messages/${msgId}`;
+    const convPath = `users/${uid}/conversations/${conversationId}`;
+
+    const existingConv = conversations.find(
+      (c) => c.id === conversationId
+    );
+
+    if (!existingConv) {
+      throw new Error(
+        'Conversation not found. Create or load the conversation first.'
+      );
+    }
+
+    const nextCount = (existingConv.messageCount ?? 0) + 1;
+
+    const msgData = {
+      ownerId: uid,
+      conversationId,
+      role: payload.role,
+      content: payload.content.slice(0, 12000),
+      feedback: 'none',
+      savedAsInsight: false,
+      createdAt: serverTimestamp(),
+    };
+
+    if (payload.metrics?.length > 0) {
+      msgData.metrics = payload.metrics.slice(0, 8);
+    }
+
+    // Operation 1: Save message
+    try {
+      await setDoc(doc(db, msgPath), msgData);
+    } catch (err) {
+      console.error('MESSAGE CREATE FAILED:', err);
+      handleFirestoreError(err, OperationType.WRITE, msgPath);
+      throw err;
+    }
+
+    // Operation 2: Update conversation
+    try {
+      await updateDoc(doc(db, convPath), {
+        lastMessagePreview: payload.content
+          .replace(/\s+/g, ' ')
+          .slice(0, 180),
+        messageCount: nextCount,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.error('CONVERSATION UPDATE FAILED:', err);
+      handleFirestoreError(err, OperationType.UPDATE, convPath);
+      throw err;
+    }
+
+    return msgId;
+  },
+  [requireUid, conversations]
+);
+
 
   const updateMessageMeta = useCallback(
     async (conversationId, messageId, patch) => {
