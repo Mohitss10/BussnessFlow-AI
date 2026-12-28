@@ -11,9 +11,9 @@ function decodeBase64Url(segment) {
   return Buffer.from(segment, 'base64url');
 }
 
-async function fetchGooglePublicKeys() {
+async function fetchGooglePublicKeys(forceRefresh = false) {
   const now = Date.now();
-  if (jwksCache.keys.length > 0 && now < jwksCache.expiresAt) {
+  if (!forceRefresh && jwksCache.keys.length > 0 && now < jwksCache.expiresAt) {
     return jwksCache.keys;
   }
 
@@ -61,8 +61,12 @@ export async function verifyFirebaseIdToken(idToken) {
     throw new ApiError(500, 'Firebase project ID is not configured on the server.', 'AUTH_CONFIG_MISSING');
   }
 
-  const keys = await fetchGooglePublicKeys();
-  const jwk = keys.find((k) => k.kid === header.kid);
+  let keys = await fetchGooglePublicKeys(false);
+  let jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    keys = await fetchGooglePublicKeys(true);
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
   if (!jwk) {
     throw new ApiError(401, 'Authentication key not recognized.', 'AUTH_INVALID_KEY');
   }

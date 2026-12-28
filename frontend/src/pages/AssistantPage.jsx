@@ -21,9 +21,35 @@ import {
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useWorkspace } from '../context/WorkspaceContext.jsx';
-import { db, handleFirestoreError, OperationType } from '../config/firebase.js';
+import { db } from '../config/firebase.js';
 import { sendAssistantChat } from '../services/assistantService.js';
 import { useToast } from '../components/common/Toast.jsx';
+
+function friendlyAssistantError(err, fallback = 'Unable to reach AI Business Assistant.') {
+  if (!err) return fallback;
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.startsWith('{') && raw.includes('"operationType"')) {
+    try {
+      const parsed = JSON.parse(raw);
+      const inner = String(parsed?.error || '');
+      if (inner.includes('PERMISSION_DENIED') || inner.includes('Missing or insufficient permissions')) {
+        return parsed?.authInfo?.emailVerified === false
+          ? 'Please verify your email address to save chat history. You can still chat below.'
+          : 'You do not have permission to access this conversation right now.';
+      }
+      if (inner.includes('requires an index') || inner.includes('FAILED_PRECONDITION')) {
+        return 'Chat history index is still initializing. You can continue chatting in this session.';
+      }
+      return inner || fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  if (raw.includes('PERMISSION_DENIED') || raw.includes('Missing or insufficient permissions')) {
+    return 'Please verify your email address to save chat history.';
+  }
+  return raw || fallback;
+}
 
 const QUICK_PROMPTS = [
   { label: 'Revenue drivers', prompt: 'What are my top revenue drivers and which category is performing best?' },
@@ -85,6 +111,7 @@ export function AssistantPage() {
   const [historyQuery, setHistoryQuery] = useState('');
   const [activeConvId, setActiveConvId] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [ephemeralMessages, setEphemeralMessages] = useState([]);
   const [composer, setComposer] = useState('');
   const [thinking, setThinking] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -93,6 +120,8 @@ export function AssistantPage() {
   const [lastFollowUp, setLastFollowUp] = useState('');
 
   const scrollEndRef = useRef(null);
+
+  const visibleMessages = messages.length > 0 ? messages : ephemeralMessages;
 
   useEffect(() => {
     if (!activeConvId && conversations.length > 0) {
@@ -116,15 +145,19 @@ export function AssistantPage() {
       q,
       (snap) => {
         setMessages(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+        setEphemeralMessages([]);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, path),
+      (err) => {
+        console.error('Messages listener error:', err);
+        setErrorMsg(friendlyAssistantError(err, 'Could not load conversation history.'));
+      },
     );
     return () => unsub();
   }, [user, activeConvId]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, thinking]);
+  }, [visibleMessages.length, thinking]);
 
   const filteredConversations = useMemo(() => {
     const q = historyQuery.trim().toLowerCase();
@@ -132,56 +165,102 @@ export function AssistantPage() {
   }, [conversations, historyQuery]);
 
   const handleNewChat = async () => {
+    setEphemeralMessages([]);
+    setErrorMsg('');
+    setLastFollowUp('');
     try {
       const id = await createConversation('New Business Analysis');
       setActiveConvId(id);
-      setErrorMsg('');
-      setLastFollowUp('');
-    } catch {
-      showToast('Could not start a new conversation.', 'error');
+    } catch (err) {
+      setActiveConvId(null);
+      setErrorMsg(friendlyAssistantError(err, 'Could not start a saved conversation.'));
     }
   };
 
-  const sendPrompt = async (text) => {
-    const trimmed = text.trim();
+  const sendPrompt = async (text, { skipUserMessage = false } = {}) => {
+    const trimmed = String(text ?? '').trim();
     if (!trimmed || thinking) return;
     setErrorMsg('');
-    setComposer('');
+    if (!skipUserMessage) setComposer('');
     setThinking(true);
     setLastFollowUp('');
 
-    try {
-      let convId = activeConvId;
-      if (!convId) {
-        const title = trimmed.slice(0, 48);
-        convId = await createConversation(title);
-        setActiveConvId(convId);
-      } else if (messages.length === 0) {
-        await renameConversation(convId, trimmed.slice(0, 48));
-      }
-
-      await addMessage(convId, { role: 'user', content: trimmed });
-
-      const historyPayload = messages.slice(-8).map((m) => ({
+    let convId = activeConvId;
+    let canPersist = true;
+    const baseHistory = visibleMessages
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+      .slice(-8)
+      .map((m) => ({
         role: m.role,
         content: m.content.slice(0, 4000),
       }));
 
+    if (!skipUserMessage) {
+      try {
+        if (!convId) {
+          const title = trimmed.slice(0, 48);
+          convId = await createConversation(title);
+          setActiveConvId(convId);
+        } else if (visibleMessages.length === 0) {
+          await renameConversation(convId, trimmed.slice(0, 48));
+        }
+        await addMessage(convId, { role: 'user', content: trimmed });
+      } catch (err) {
+        canPersist = false;
+        setErrorMsg(friendlyAssistantError(err, 'Could not save this message to history.'));
+        setEphemeralMessages((prev) => [
+          ...prev,
+          { id: `local-user-${Date.now()}`, role: 'user', content: trimmed, localOnly: true },
+        ]);
+      }
+    }
+
+    try {
       const data = await sendAssistantChat({
         message: trimmed,
-        history: historyPayload,
+        history: baseHistory,
         context: workspaceSnapshot,
       });
 
-      await addMessage(convId, {
-        role: 'assistant',
-        content: data.reply || 'I analyzed your workspace snapshot.',
-        metrics: data.metrics ?? [],
-      });
+      const replyContent = String(data?.reply || 'I analyzed your workspace snapshot.');
+      const replyMetrics = Array.isArray(data?.metrics) ? data.metrics : [];
 
-      if (data.followUpPrompt) setLastFollowUp(data.followUpPrompt);
+      if (canPersist && convId) {
+        try {
+          await addMessage(convId, {
+            role: 'assistant',
+            content: replyContent,
+            metrics: replyMetrics,
+          });
+        } catch (persistErr) {
+          setEphemeralMessages((prev) => [
+            ...prev,
+            {
+              id: `local-ai-${Date.now()}`,
+              role: 'assistant',
+              content: replyContent,
+              metrics: replyMetrics,
+              localOnly: true,
+            },
+          ]);
+          setErrorMsg(friendlyAssistantError(persistErr, 'Reply received, but could not save to history.'));
+        }
+      } else {
+        setEphemeralMessages((prev) => [
+          ...prev,
+          {
+            id: `local-ai-${Date.now()}`,
+            role: 'assistant',
+            content: replyContent,
+            metrics: replyMetrics,
+            localOnly: true,
+          },
+        ]);
+      }
+
+      if (data?.followUpPrompt) setLastFollowUp(data.followUpPrompt);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to reach AI Business Assistant.');
+      setErrorMsg(friendlyAssistantError(err, 'Unable to reach AI Business Assistant.'));
     } finally {
       setThinking(false);
     }
@@ -255,10 +334,13 @@ export function AssistantPage() {
     }
   };
 
-  const lastUserMessage = [...messages].reverse().find((m) => m.role === 'user');
+  const lastUserMessage = [...visibleMessages].reverse().find((m) => m.role === 'user');
 
   const selectConversation = (id) => {
     setActiveConvId(id);
+    setEphemeralMessages([]);
+    setErrorMsg('');
+    setLastFollowUp('');
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setSidebarOpen(false);
     }
@@ -390,7 +472,16 @@ export function AssistantPage() {
         </div>
 
         <div className="flex-1 overflow-y-auto p-3.5 sm:p-6 space-y-5">
-          {messages.length === 0 && !thinking ? (
+          {errorMsg && (
+            <div className="max-w-3xl mx-auto p-3.5 rounded-xl bg-danger-container border border-danger/40 text-on-danger-container text-xs flex items-center justify-between gap-3">
+              <span>{errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg('')} className="text-on-danger-container cursor-pointer shrink-0" aria-label="Dismiss error">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {visibleMessages.length === 0 && !thinking ? (
             <div className="max-w-2xl mx-auto py-4 sm:py-10 space-y-5 sm:space-y-6 text-center">
               <div className="w-12 h-12 rounded-2xl bg-primary-container border border-primary/30 text-primary flex items-center justify-center mx-auto">
                 <Sparkles className="w-6 h-6" />
@@ -419,7 +510,7 @@ export function AssistantPage() {
             </div>
           ) : (
             <div className="max-w-3xl mx-auto space-y-4 sm:space-y-5">
-              {messages.map((msg) => (
+              {visibleMessages.map((msg) => (
                 <div
                   key={msg.id}
                   className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
@@ -431,7 +522,7 @@ export function AssistantPage() {
                         : 'bg-surface-elevated border border-border text-secondary-text text-sm'
                     }`}
                   >
-                    <div className="space-y-1.5">{renderFormattedText(msg.content)}</div>
+                    <div className="space-y-1.5">{renderFormattedText(String(msg.content || ''))}</div>
 
                     {msg.role === 'assistant' && msg.metrics && msg.metrics.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2">
@@ -447,40 +538,44 @@ export function AssistantPage() {
 
                     {msg.role === 'assistant' && (
                       <div className="flex flex-wrap items-center gap-1 pt-2 border-t border-border/70">
-                        <button type="button" onClick={() => void handleCopy(msg.content)} className="px-2 py-1 rounded text-[11px] text-muted-text hover:text-foreground inline-flex items-center gap-1 cursor-pointer">
+                        <button type="button" onClick={() => void handleCopy(String(msg.content || ''))} className="px-2 py-1 rounded text-[11px] text-muted-text hover:text-foreground inline-flex items-center gap-1 cursor-pointer">
                           <Copy className="w-3 h-3" /> Copy
                         </button>
                         {lastUserMessage && (
-                          <button type="button" onClick={() => void sendPrompt(lastUserMessage.content)} className="px-2 py-1 rounded text-[11px] text-muted-text hover:text-foreground inline-flex items-center gap-1 cursor-pointer">
+                          <button type="button" onClick={() => void sendPrompt(lastUserMessage.content, { skipUserMessage: true })} className="px-2 py-1 rounded text-[11px] text-muted-text hover:text-foreground inline-flex items-center gap-1 cursor-pointer">
                             <RefreshCw className="w-3 h-3" /> Regenerate
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void handleFeedback(msg, 'helpful')}
-                          className={`p-1.5 rounded cursor-pointer ${msg.feedback === 'helpful' ? 'text-success' : 'text-muted-text hover:text-foreground'}`}
-                          aria-label="Mark helpful"
-                        >
-                          <ThumbsUp className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleFeedback(msg, 'not_helpful')}
-                          className={`p-1.5 rounded cursor-pointer ${msg.feedback === 'not_helpful' ? 'text-danger' : 'text-muted-text hover:text-foreground'}`}
-                          aria-label="Mark not helpful"
-                        >
-                          <ThumbsDown className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => !msg.savedAsInsight && void handleSaveInsight(msg)}
-                          className={`ml-auto px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 cursor-pointer ${
-                            msg.savedAsInsight ? 'text-primary font-semibold' : 'text-muted-text hover:text-primary'
-                          }`}
-                        >
-                          {msg.savedAsInsight ? <BookmarkCheck className="w-3 h-3" /> : <Bookmark className="w-3 h-3" />}
-                          {msg.savedAsInsight ? 'Saved' : 'Save insight'}
-                        </button>
+                        {!msg.localOnly && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleFeedback(msg, 'helpful')}
+                              className={`p-1.5 rounded cursor-pointer ${msg.feedback === 'helpful' ? 'text-success' : 'text-muted-text hover:text-foreground'}`}
+                              aria-label="Mark helpful"
+                            >
+                              <ThumbsUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleFeedback(msg, 'not_helpful')}
+                              className={`p-1.5 rounded cursor-pointer ${msg.feedback === 'not_helpful' ? 'text-danger' : 'text-muted-text hover:text-foreground'}`}
+                              aria-label="Mark not helpful"
+                            >
+                              <ThumbsDown className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => !msg.savedAsInsight && void handleSaveInsight(msg)}
+                              className={`ml-auto px-2 py-1 rounded text-[11px] inline-flex items-center gap-1 cursor-pointer ${
+                                msg.savedAsInsight ? 'text-primary font-semibold' : 'text-muted-text hover:text-primary'
+                              }`}
+                            >
+                              {msg.savedAsInsight ? <BookmarkCheck className="w-3 h-3" /> : <Bookmark className="w-3 h-3" />}
+                              {msg.savedAsInsight ? 'Saved' : 'Save insight'}
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -493,15 +588,6 @@ export function AssistantPage() {
                     <span className="w-2 h-2 rounded-full bg-primary animate-pulse" />
                     Analyzing your live workspace snapshot...
                   </div>
-                </div>
-              )}
-
-              {errorMsg && (
-                <div className="p-3.5 rounded-xl bg-danger-container border border-danger/40 text-on-danger-container text-xs flex items-center justify-between gap-3">
-                  <span>{errorMsg}</span>
-                  <button type="button" onClick={() => setErrorMsg('')} className="text-on-danger-container cursor-pointer">
-                    <X className="w-4 h-4" />
-                  </button>
                 </div>
               )}
 

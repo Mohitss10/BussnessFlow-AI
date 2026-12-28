@@ -1,10 +1,75 @@
 import { getGeminiClient, mapGeminiError } from '../integrations/gemini/geminiClient.js';
 import { formatWorkspaceContext } from '../utils/formatContext.js';
 
+const VALID_IMPACTS = new Set(['High', 'Medium', 'Low']);
+
+function safeParseModelJson(raw, fallback) {
+  const text = String(raw ?? '').trim();
+  if (!text) return fallback;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced?.[1]) {
+      try {
+        return JSON.parse(fenced[1].trim());
+      } catch {
+        // Fall through
+      }
+    }
+    const objStart = text.indexOf('{');
+    const objEnd = text.lastIndexOf('}');
+    const arrStart = text.indexOf('[');
+    const arrEnd = text.lastIndexOf(']');
+    if (Array.isArray(fallback) && arrStart !== -1 && arrEnd > arrStart) {
+      try {
+        return JSON.parse(text.slice(arrStart, arrEnd + 1));
+      } catch {
+        // Fall through
+      }
+    }
+    if (objStart !== -1 && objEnd > objStart) {
+      try {
+        return JSON.parse(text.slice(objStart, objEnd + 1));
+      } catch {
+        // Fall through
+      }
+    }
+    return fallback;
+  }
+}
+
+function normalizeMetrics(metrics) {
+  if (!Array.isArray(metrics)) return [];
+  return metrics
+    .slice(0, 3)
+    .filter((m) => m && typeof m === 'object')
+    .map((m) => ({
+      label: String(m.label ?? 'Metric').trim().slice(0, 60) || 'Metric',
+      value: String(m.value ?? '-').trim().slice(0, 60) || '-',
+      change: String(m.change ?? '').trim().slice(0, 60),
+      positive: Boolean(m.positive),
+    }));
+}
+
+function normalizeInsights(insights) {
+  if (!Array.isArray(insights)) return [];
+  return insights
+    .slice(0, 4)
+    .filter((ins) => ins && typeof ins === 'object')
+    .map((ins) => ({
+      title: String(ins.title ?? 'Business Insight').trim().slice(0, 160) || 'Business Insight',
+      summary: String(ins.summary ?? 'Review your latest workspace metrics for opportunities.').trim().slice(0, 1200) || 'Review your latest workspace metrics.',
+      impact: VALID_IMPACTS.has(ins.impact) ? ins.impact : 'Medium',
+      category: String(ins.category ?? 'Operations').trim().slice(0, 60) || 'Operations',
+    }));
+}
+
 export async function generateAssistantReply({ message, history = [], context }) {
   const ai = getGeminiClient();
   const contextText = formatWorkspaceContext(context);
   const historyTranscript = history
+    .filter((item) => item && typeof item.content === 'string' && item.content.trim())
     .slice(-8)
     .map((item) => `${item.role === 'user' ? 'User' : 'Assistant'}: ${item.content}`)
     .join('\n\n');
@@ -61,13 +126,20 @@ ${contextText}`,
       },
     });
 
-    const raw = interaction.output_text?.trim() || '{}';
-    const data = JSON.parse(raw);
+    const raw = interaction.output_text?.trim() || '';
+    const data = safeParseModelJson(raw, null);
+    if (!data || typeof data !== 'object') {
+      return {
+        reply: raw || 'I could not generate a response from the current snapshot.',
+        metrics: [],
+        followUpPrompt: '',
+      };
+    }
 
     return {
-      reply: data.reply || 'I could not generate a response from the current snapshot.',
-      metrics: Array.isArray(data.metrics) ? data.metrics.slice(0, 3) : [],
-      followUpPrompt: data.followUpPrompt || '',
+      reply: String(data.reply || raw || 'I could not generate a response from the current snapshot.').slice(0, 12000),
+      metrics: normalizeMetrics(data.metrics),
+      followUpPrompt: typeof data.followUpPrompt === 'string' ? data.followUpPrompt.slice(0, 300) : '',
     };
   } catch (err) {
     throw mapGeminiError(err);
@@ -105,10 +177,10 @@ export async function generateWorkspaceInsights({ context }) {
     });
 
     const raw = interaction.output_text?.trim() || '[]';
-    const parsedInsights = JSON.parse(raw);
+    const parsedInsights = safeParseModelJson(raw, []);
 
     return {
-      insights: Array.isArray(parsedInsights) ? parsedInsights.slice(0, 4) : [],
+      insights: normalizeInsights(parsedInsights),
     };
   } catch (err) {
     throw mapGeminiError(err);
